@@ -47,7 +47,8 @@ def test_a100_80_argv_has_verified_flags_and_localhost_only():
     }
     assert _value(argv, "--reasoning-parser") == "qwen4"
     assert _value(argv, "--tool-call-parser") == "qwen4"
-    assert _value(argv, "--quantization") == "marlin"
+    assert "--quantization" not in argv  # vLLM auto-detects compressed-tensors
+    assert _value(argv, "--linear-backend") == "marlin"  # Marlin is a kernel
     assert "--engram-config" not in argv  # 80 GB does not need PLE disk offload
     assert "0.0.0.0" not in " ".join(argv)
 

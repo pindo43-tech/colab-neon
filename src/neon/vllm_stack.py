@@ -113,6 +113,10 @@ class Profile:
     max_num_seqs: int
     max_num_batched_tokens: int
     quantization: Optional[str] = None
+    #: Kernel backend (``--linear-backend``). Marlin is a *kernel*, NOT a
+    #: ``--quantization`` method: weights are W4A16 compressed-tensors and vLLM
+    #: auto-detects the method from ``quantization_config`` in config.json.
+    linear_backend: Optional[str] = None
     reasoning_parser: str = "qwen4"
     tool_call_parser: str = "qwen4"
     cudagraph_mode: str = "PIECEWISE"
@@ -203,7 +207,7 @@ PROFILES: dict[str, Profile] = {
         kv_cache_dtypes=("fp8", "auto"),
         max_num_seqs=32,
         max_num_batched_tokens=16384,
-        quantization="marlin",
+        linear_backend="marlin",
         engram_disk_offload=False,
         **_COMMON,
     ),
@@ -224,7 +228,7 @@ PROFILES: dict[str, Profile] = {
         kv_cache_dtypes=("fp8", "auto"),
         max_num_seqs=24,
         max_num_batched_tokens=16384,
-        quantization="marlin",
+        linear_backend="marlin",
         engram_disk_offload=False,
         **_COMMON,
     ),
@@ -235,7 +239,7 @@ PROFILES: dict[str, Profile] = {
         kv_cache_dtypes=("fp8", "auto"),
         max_num_seqs=24,
         max_num_batched_tokens=16384,
-        quantization="marlin",
+        linear_backend="marlin",
         engram_disk_offload=True,  # host RAM is the constraint at 40 GB
         **_COMMON,
     ),
@@ -374,7 +378,10 @@ def build_argv(
     if language_model_only:
         argv.append("--language-model-only")
     if profile.quantization:
+        # Only for explicit overrides. Never pass a kernel name here.
         argv += ["--quantization", profile.quantization]
+    if profile.linear_backend:
+        argv += ["--linear-backend", profile.linear_backend]
     if profile.engram_disk_offload:
         argv += ["--engram-config", json.dumps({"disk_offload": True}, separators=(",", ":"))]
 
