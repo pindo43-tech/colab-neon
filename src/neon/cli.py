@@ -42,6 +42,15 @@ from .models import (
     refresh_registry,
 )
 from .plan import Plan, choose_plan
+from .pull import (
+    read_manifest,
+    resolve_local_mmproj,
+    resolve_local_paths,
+    resolve_pull,
+    tier_for_hardware,
+    verify_download,
+    write_manifest,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -264,8 +273,8 @@ def cmd_plan(args) -> int:
 # --------------------------------------------------------------------------- #
 # pull
 # --------------------------------------------------------------------------- #
-def cmd_pull(args) -> int:
-    state = ensure_home()
+def _pull_legacy(args, state: Path) -> int:
+    """Legacy ``--model`` path: the stock HF registry in :mod:`neon.models`."""
     if args.refresh:
         _refresh_metadata()
     plan = _resolve_plan(args, port=args.port)
@@ -345,6 +354,108 @@ def cmd_pull(args) -> int:
     return 0
 
 
+def cmd_pull(args) -> int:
+    """Download the uncensored GGUF fallback resolved from the live HF tree."""
+    state = ensure_home()
+    if getattr(args, "model", None):
+        return _pull_legacy(args, state)
+
+    tier = getattr(args, "tier", None) or tier_for_hardware(detect())
+    mmproj_mode = getattr(args, "mmproj", None) or "auto"
+    try:
+        resolved = resolve_pull(
+            getattr(args, "repo", None),
+            tier=tier,
+            quant=getattr(args, "quant", None),
+            mmproj=mmproj_mode,
+        )
+    except (KeyError, ValueError) as exc:
+        raise FetchError(str(exc)) from exc
+
+    token = hf_token()
+    files = []
+    for path, size in zip(resolved.files, resolved.sizes):
+        target = state / "models" / path
+        cached = target.exists() and target.stat().st_size == size
+        progress = None if cached else _Progress(Path(path).name)
+        try:
+            hf_download(
+                resolved.repo,
+                path,
+                state / "models",
+                expected_size=size,
+                token=token,
+                progress=progress,
+            )
+        finally:
+            if progress is not None:
+                progress.close()
+        files.append(
+            {
+                "file": path,
+                "gb": round(size / 1e9, 2),
+                "status": "cached" if cached else "downloaded",
+            }
+        )
+
+    mmproj = None
+    if resolved.mmproj:
+        target = state / "models" / resolved.mmproj
+        cached = target.exists() and (
+            resolved.mmproj_size is None or target.stat().st_size == resolved.mmproj_size
+        )
+        progress = None if cached else _Progress(resolved.mmproj)
+        try:
+            hf_download(
+                resolved.repo,
+                resolved.mmproj,
+                state / "models",
+                expected_size=resolved.mmproj_size,
+                token=token,
+                progress=progress,
+            )
+        finally:
+            if progress is not None:
+                progress.close()
+        mmproj = {
+            "file": resolved.mmproj,
+            "gb": round((resolved.mmproj_size or 0) / 1e9, 2),
+            "status": "cached" if cached else "downloaded",
+        }
+
+    verify_download(resolved, state / "models")
+    manifest = write_manifest(state, resolved, files=files, mmproj=mmproj)
+
+    payload = {
+        "repo": resolved.repo,
+        "tier": resolved.tier,
+        "quant": resolved.quant,
+        "quant_dir": resolved.directory,
+        "home": str(state),
+        "files": files,
+        "mmproj": mmproj,
+        "manifest": str(manifest),
+    }
+    human = [
+        f"pull: {resolved.quant} ({resolved.directory}) from {resolved.repo} "
+        f"[{resolved.tier}]"
+    ]
+    human += [
+        f"  {'✓' if entry['status'] == 'cached' else '+'} {entry['file']} "
+        f"({entry['gb']} GB)"
+        for entry in files
+    ]
+    if mmproj:
+        human.append(
+            f"  {'✓' if mmproj['status'] == 'cached' else '+'} {mmproj['file']} "
+            f"({mmproj['gb']} GB)"
+        )
+    human.append(f"  manifest: {manifest}")
+    _print(payload, args.json, human)
+    return 0
+
+
+
 # --------------------------------------------------------------------------- #
 # serve / chat
 # --------------------------------------------------------------------------- #
@@ -352,23 +463,61 @@ def cmd_serve(args) -> int:
     state = ensure_home()
     hw = detect()
     plan = _resolve_plan(args, port=args.port)
-    spec = _resolve_quant(args, plan)
+    manifest = None if getattr(args, "model", None) else read_manifest(state)
 
-    missing = [str(p) for p in _model_paths(state, spec) if not p.exists()]
-    if missing:
-        sys.stderr.write(
-            "error: model weights are missing:\n  "
-            + "\n  ".join(missing)
-            + "\nRun `python -m neon pull` first.\n"
-        )
-        return 2
+    spec: Optional[Quant] = None
+    manifest_repo = None
+    if manifest:
+        model_paths = resolve_local_paths(state, manifest)
+        missing = [str(path) for path in model_paths if not path.exists()]
+        if missing or not model_paths:
+            sys.stderr.write(
+                "error: model weights are missing:\n  "
+                + "\n  ".join(missing or ["(manifest has no files)"])
+                + "\nRun `python -m neon pull` first.\n"
+            )
+            return 2
+        model_path = model_paths[0]  # llama.cpp auto-loads the remaining shards
+        quant_name = str(manifest.get("quant") or "?")
+        quant_dir = str(manifest.get("quant_dir") or "")
+        manifest_repo = manifest.get("repo")
+    else:
+        spec = _resolve_quant(args, plan)
+        missing = [str(path) for path in _model_paths(state, spec) if not path.exists()]
+        if missing:
+            sys.stderr.write(
+                "error: model weights are missing:\n  "
+                + "\n  ".join(missing)
+                + "\nRun `python -m neon pull` first.\n"
+            )
+            return 2
+        model_path = primary_path(state, spec)
+        quant_name = spec.name
+        quant_dir = spec.dir
 
-    mmproj = _mmproj_path(state, plan)
-    if plan.vision and mmproj is None:
+    mmproj = None
+    mmproj_mode = str(getattr(args, "mmproj", None) or "auto")
+    if not args.no_vision and mmproj_mode.lower() != "none":
+        if mmproj_mode.lower() == "auto":
+            mmproj = (
+                resolve_local_mmproj(state, manifest)
+                if manifest
+                else _mmproj_path(state, plan)
+            )
+        else:
+            candidate = state / "models" / mmproj_mode
+            mmproj = candidate if candidate.exists() else None
+            if mmproj is None:
+                sys.stderr.write(
+                    f"warning: --mmproj {mmproj_mode} is not on disk; "
+                    "run `python -m neon pull`\n"
+                )
+    if not args.no_vision and mmproj is None:
         sys.stderr.write(
             "warning: vision planned but mmproj is missing; starting text-only "
             "(run `python -m neon pull` to fetch it)\n"
         )
+
 
     kind = "cuda" if plan.backend.startswith("cuda") else "cpu"
     try:
@@ -398,7 +547,7 @@ def cmd_serve(args) -> int:
         sys.stderr.write(f"warning: port {args.port} busy, using {port}\n")
 
     server = LlamaServer(
-        primary_path(state, spec),
+        model_path,
         server_bin=binary.server,
         cudart_dir=binary.cudart_dir,
         port=port,
@@ -413,13 +562,15 @@ def cmd_serve(args) -> int:
     payload = {
         "url": server.base_url,
         "port": port,
-        "quant": spec.name,
-        "quant_dir": spec.dir,
+        "quant": quant_name,
+        "quant_dir": quant_dir,
+        "repo": manifest_repo or plan.repo,
         "backend": plan.backend,
         "devices": devices,
         "cudart_dir": str(binary.cudart_dir) if binary.cudart_dir else None,
         "ld_library_path": server.ld_library_path,
         "log": str(server.log_path),
+        "mmproj": str(mmproj) if mmproj else None,
         "plan": plan.to_dict(),
     }
 
@@ -434,7 +585,7 @@ def cmd_serve(args) -> int:
         return 0
 
     sys.stderr.write(
-        f"starting llama-server on {server.base_url} ({spec.name}, ctx {plan.ctx}, "
+        f"starting llama-server on {server.base_url} ({quant_name}, ctx {plan.ctx}, "
         f"ngl {plan.n_gpu_layers}); cold load can take ~115 s\n"
     )
     try:
@@ -449,7 +600,7 @@ def cmd_serve(args) -> int:
         args.json,
         [
             f"server: {payload['url']} (pid {payload.get('pid')})",
-            f"quant: {spec.name} ({spec.dir}) ctx={plan.ctx} ngl={plan.n_gpu_layers}",
+            f"quant: {quant_name} ({quant_dir}) ctx={plan.ctx} ngl={plan.n_gpu_layers}",
             f"devices: {', '.join(devices) if devices else 'cpu'}",
             f"log: {server.log_path}",
             "Ctrl+C to stop.",
@@ -773,6 +924,52 @@ def cmd_bench(args) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# capacity
+# --------------------------------------------------------------------------- #
+def _csv_ints(value: str) -> list[int]:
+    return [int(part.strip()) for part in str(value).split(",") if part.strip()]
+
+
+def _csv_strs(value: str) -> list[str]:
+    return [part.strip() for part in str(value).split(",") if part.strip()]
+
+
+def cmd_capacity(args) -> int:
+    from .capacity_run import run_capacity
+
+    code = run_capacity(
+        tier=args.tier,
+        profiles=_csv_strs(args.profiles),
+        out=args.out,
+        runs=_csv_ints(args.runs),
+        shared_prefix_tokens=args.shared_prefix_tokens,
+        per_agent_tokens=args.per_agent_tokens,
+        port=args.port,
+    )
+    payload: dict = {"out": str(args.out), "backend": "unknown"}
+    try:
+        payload = json.loads(Path(args.out).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    winner = payload.get("winner")
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+    else:
+        print(f"capacity report: {args.out}")
+        print(f"backend: {payload.get('backend')}  tier: {payload.get('tier')}")
+        if winner:
+            profile = (payload.get("profiles") or {}).get(winner) or {}
+            measured = profile.get("measured") or {}
+            print(
+                f"winner: {winner}  safe_subagents={payload.get('safe_max_concurrent_subagents')}  "
+                f"ttft_ms={measured.get('ttft_ms')}  tok_s_aggregate={measured.get('tok_s_aggregate')}"
+            )
+        else:
+            print("winner: none (no zero-preemption profile); see profiles/reason")
+    return code
+
+
+# --------------------------------------------------------------------------- #
 # parser
 # --------------------------------------------------------------------------- #
 def build_parser() -> argparse.ArgumentParser:
@@ -797,12 +994,45 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--port", type=int, default=DEFAULT_PORT)
     plan.set_defaults(func=cmd_plan)
 
-    pull = sub.add_parser("pull", help="download the planned GGUF quant (resumable)")
-    pull.add_argument("--quant", default=None, help="e.g. Q4_K_M (default: plan quantity)")
+    pull = sub.add_parser(
+        "pull",
+        help="download the uncensored GGUF fallback (repo-specific, resumable)",
+        description=(
+            "Resolve shard + mmproj filenames from the live HF tree and download "
+            "the uncensored/abliterated GGUF. With neither --repo nor --model the "
+            "tier's verified registry fallback is used (40 GB -> AtomicChat "
+            "AD-IQ3_S, 80 GB/G4 -> SC117 UD-Q4_K_XL)."
+        ),
+    )
+    pull.add_argument(
+        "--repo",
+        default=None,
+        help="HF repo id (default: gguf_registry.fallback_for(--tier))",
+    )
+    pull.add_argument(
+        "--tier",
+        choices=("A100_40", "A100_80", "G4"),
+        default=None,
+        help="cascade tier used to pick the default repo (default: detected)",
+    )
+    pull.add_argument(
+        "--quant",
+        default=None,
+        help="quant name/directory, e.g. AD-IQ3_S / UD-Q4_K_XL (default: tier primary)",
+    )
+    pull.add_argument(
+        "--mmproj",
+        default="auto",
+        help="auto (resolve from tree) | none | explicit filename",
+    )
     pull.add_argument("--ctx", type=int, default=None)
     pull.add_argument("--no-vision", action="store_true")
-    pull.add_argument("--model", default=None)
-    pull.add_argument("--refresh", action="store_true")
+    pull.add_argument(
+        "--model",
+        default=None,
+        help="legacy: use the stock neon.models registry instead (not uncensored)",
+    )
+    pull.add_argument("--refresh", action="store_true", help="legacy --model only")
     pull.add_argument("--json", action="store_true")
     pull.add_argument("--port", type=int, default=DEFAULT_PORT)
     pull.set_defaults(func=cmd_pull)
@@ -813,6 +1043,11 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--ngl", type=int, default=None)
     serve.add_argument("--threads", type=int, default=None)
     serve.add_argument("--quant", default=None)
+    serve.add_argument(
+        "--mmproj",
+        default="auto",
+        help="auto (use the pulled manifest/disk filename) | none | explicit filename",
+    )
     serve.add_argument("--model", default=None)
     serve.add_argument("--no-vision", action="store_true")
     serve.add_argument("--background", action="store_true")
@@ -863,6 +1098,31 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--port", type=int, default=DEFAULT_PORT)
     bench.add_argument("--tokens", type=int, default=64)
     bench.set_defaults(func=cmd_bench)
+
+    capacity = sub.add_parser(
+        "capacity",
+        help="run the live 1M vs 500K capacity benchmark (127.0.0.1 only)",
+    )
+    cap_sub = capacity.add_subparsers(dest="capacity_command", required=True)
+    cap_run = cap_sub.add_parser(
+        "run",
+        help="ensure vLLM, start it per profile, stress it, write the report",
+        description=(
+            "Measure real KV budget, concurrency and preemptions per context "
+            "profile, then pick the zero-preemption winner."
+        ),
+    )
+    cap_run.add_argument(
+        "--tier", choices=("A100_40", "A100_80", "G4"), default="A100_40"
+    )
+    cap_run.add_argument("--profiles", default="1m,500k")
+    cap_run.add_argument("--out", default="/content/capacity_report.json")
+    cap_run.add_argument("--runs", default="1,4,8,12,16", help="comma-separated concurrency levels")
+    cap_run.add_argument("--shared-prefix-tokens", type=int, default=65536)
+    cap_run.add_argument("--per-agent-tokens", type=int, default=32768)
+    cap_run.add_argument("--port", type=int, default=8000)
+    cap_run.add_argument("--json", action="store_true")
+    cap_run.set_defaults(func=cmd_capacity)
 
     return parser
 

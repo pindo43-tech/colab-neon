@@ -197,6 +197,12 @@ class GgufCandidate:
         }
 
 
+#: Default tier when detection is ambiguous (the 40 GB A100 is the common rung).
+DEFAULT_TIER = "A100_40"
+
+#: Threshold (GiB) at or above which a CUDA device is treated as the 80 GB rung.
+TIER_80_VRAM_GB = 70.0
+
 #: Tier -> (repo, quant, role).  Incomplete ISTA is deliberately absent.
 TIER_GGUF: dict[str, tuple[tuple[str, str, str], ...]] = {
     "A100_40": ((ATOMIC, "AD-IQ3_S", "primary"), (SC117, "UD-IQ4_XS", "alt")),
@@ -205,9 +211,34 @@ TIER_GGUF: dict[str, tuple[tuple[str, str, str], ...]] = {
 }
 
 
+def _tier_key(tier: Optional[str]) -> str:
+    key = (tier or DEFAULT_TIER).strip()
+    return key if key in TIER_GGUF else DEFAULT_TIER
+
+
+def tier_for_hardware(hardware=None) -> str:
+    """Map a detected :class:`neon.hardware.Hardware` snapshot to a cascade tier."""
+    if hardware is None:
+        from .hardware import detect
+
+        hardware = detect()
+    name = str(getattr(hardware, "name", "") or "").upper()
+    vram = float(getattr(hardware, "vram_gb", 0.0) or 0.0)
+    if "G4" in name or "RTX PRO 6000" in name or "BLACKWELL" in name:
+        return "G4"
+    if vram >= TIER_80_VRAM_GB or "A100-80" in name or "H100" in name:
+        return "A100_80"
+    return DEFAULT_TIER
+
+
+def fallback_for(tier: Optional[str] = None) -> dict:
+    """The primary verified GGUF fallback for a tier (never gated, never incomplete)."""
+    return fallback_candidates(tier)[0]
+
+
 def fallback_candidates(tier: Optional[str] = None) -> list[dict]:
     """Ordered, verified candidates for a cascade tier (A100-40 by default)."""
-    rows = TIER_GGUF.get(tier or "A100_40", TIER_GGUF["A100_40"])
+    rows = TIER_GGUF[_tier_key(tier)]
     candidates = []
     for repo_key, quant_name, role in rows:
         repo = GGUF_REPOS[repo_key]
@@ -262,6 +293,7 @@ def assert_usable(repo: str) -> None:
 
 __all__ = [
     "ATOMIC",
+    "DEFAULT_TIER",
     "GATED",
     "GATED_LINEAGE",
     "GGUF_REPOS",
@@ -273,6 +305,8 @@ __all__ = [
     "TIER_GGUF",
     "assert_usable",
     "fallback_candidates",
+    "fallback_for",
     "pick_mmproj",
     "resolve_mmproj_from_tree",
+    "tier_for_hardware",
 ]

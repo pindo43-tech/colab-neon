@@ -199,6 +199,10 @@ def venv_python(venv_dir: Path | str = DEFAULT_VENV) -> Path:
     return Path(venv_dir) / "bin" / "python"
 
 
+#: The stable public name used by the capacity runner.
+ensure = ensure_vllm_env
+
+
 def status(venv_dir: Path | str = DEFAULT_VENV) -> dict:
     py = venv_python(venv_dir)
     return {
