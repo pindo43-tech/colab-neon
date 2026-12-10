@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "colab-neon"
+version = "0.1.0"
+description = "One resumable, hardware-adaptive LLM workspace for any Google Colab accelerator (CUDA, TPU or CPU) with zero exposed ports."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "colab-neon" }]
+keywords = ["colab", "llama.cpp", "qwen", "gguf", "tpu", "cuda"]
+dependencies = [
+    "requests>=2.31",
+    "huggingface_hub>=0.23",
+    "psutil>=5.9",
+    "ipywidgets>=8.1",
+]
+
+[project.optional-dependencies]
+gpu = ["nvidia-ml-py>=12.0"]
+tpu = ["jax>=0.4"]
+test = ["pytest>=7.4"]
+
+[project.scripts]
+neon = "neon.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = ["ignore::DeprecationWarning"]

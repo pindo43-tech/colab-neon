@@ -1,0 +1,16 @@
+.venv/
+.venv*/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.scratch/
+state/
+.neon/
+*.part
+*.zip
+*.gguf
+*.log
+.DS_Store
