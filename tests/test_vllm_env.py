@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import subprocess
 
-from neon.vllm_env import DEFAULT_TIMEOUT_S, ensure_vllm_env, status, venv_python
+from neon.vllm_env import (
+    DEFAULT_TIMEOUT_S,
+    DEFAULT_TORCH_INDEX,
+    ensure_vllm_env,
+    status,
+    venv_python,
+)
 
 
 class Proc:
@@ -45,9 +51,12 @@ def test_ensure_uses_uv_venv_and_wheels_with_240s_budget():
     assert runner.calls[0][0] == ["/usr/bin/uv", "venv", "/tmp/vllm-env", "--python", "3.12"]
     install, timeout = runner.calls[1]
     assert install[:5] == ["/usr/bin/uv", "pip", "install", "--python", "/tmp/vllm-env/bin/python"]
-    assert install[-1] == "vllm"
+    assert "vllm" in install
+    assert install.index("vllm") < install.index("--extra-index-url")
     assert "--no-build-isolation" not in " ".join(install)
-    assert runner.calls[2][0][:3] == ["/tmp/vllm-env/bin/python", "-c", "import vllm; print(vllm.__version__)"]
+    probe = runner.calls[2][0]
+    assert probe[:2] == ["/tmp/vllm-env/bin/python", "-c"]
+    assert "torch.cuda.is_available()" in probe[2]  # refuse a CPU-only venv torch
     assert all(timeout <= DEFAULT_TIMEOUT_S for _argv, timeout in runner.calls)
 
 
@@ -114,3 +123,18 @@ def test_status_reports_isolation():
     payload = status("/tmp/vllm-env")
     assert payload["python"] == str(venv_python("/tmp/vllm-env"))
     assert set(payload) == {"venv", "python", "exists", "isolated"}
+
+
+def test_default_extra_index_is_the_cu130_torch_index():
+    """vLLM pins torch==2.14.0; PyPI default is CPU-only, so cu130 must be used."""
+    runner = FakeRunner()
+    result = ensure_vllm_env(
+        runner=runner,
+        which=lambda name: "/usr/bin/uv",
+        clock=lambda: 0.0,
+    )
+    install = runner.calls[1][0]
+    idx = install.index("--extra-index-url")
+    assert install[idx + 1] == DEFAULT_TORCH_INDEX
+    assert DEFAULT_TORCH_INDEX.endswith("/cu130")
+    assert result.ok

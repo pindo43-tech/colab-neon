@@ -31,6 +31,14 @@ DEFAULT_VENV = Path("/tmp/vllm-env")
 DEFAULT_TIMEOUT_S = 240.0
 UV_HTTP_TIMEOUT = "600"
 
+#: vLLM 0.35.0 pins ``torch==2.14.0``.  PyPI's default torch wheel is NOT the
+#: CUDA 13 build Colab ships (2.14.1+cu130); without this index the venv gets a
+#: CPU-only torch and ``import vllm`` dies on a kernel-less build.  Override with
+#: ``NEON_TORCH_INDEX`` for a CUDA 12.x host.
+DEFAULT_TORCH_INDEX = os.environ.get(
+    "NEON_TORCH_INDEX", "https://download.pytorch.org/whl/cu130"
+)
+
 
 class VllmEnvError(RuntimeError):
     """The isolated environment could not be built in time."""
@@ -105,6 +113,7 @@ def ensure_vllm_env(
 
     env = dict(os.environ)
     env["UV_HTTP_TIMEOUT"] = UV_HTTP_TIMEOUT
+    extra_index_url = extra_index_url or DEFAULT_TORCH_INDEX
     # Never mutate Colab's system site-packages.
     env.pop("PIP_EXTRA_INDEX_URL", None)
 
@@ -165,7 +174,7 @@ def ensure_vllm_env(
                 elapsed_s=clock() - started,
                 commands=commands,
             )
-        probe = [str(py), "-c", "import vllm; print(vllm.__version__)"]
+        probe = [str(py), "-c", "import vllm, torch; assert torch.cuda.is_available(), 'venv torch is CPU-only: wrong --extra-index-url'; print(vllm.__version__)"]
         commands.append(probe)
         try:
             proc = run(probe, timeout=max(1.0, left), env=env)
