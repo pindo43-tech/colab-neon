@@ -53,9 +53,16 @@ CUDA_BUILD_PREFERENCE = "12.8"
 #: Where Colab/driver exposes libcuda.so.1; missing this silently disables CUDA.
 LD_NVIDIA = "/usr/lib64-nvidia"
 
-_CPU_ASSET = re.compile(r"llama-b(\d+)-bin-ubuntu-x64\.(?:tar\.gz|tgz|zip)$")
-_CUDA_ASSET = re.compile(r"llama-b(\d+)-bin-ubuntu-cuda-([0-9.]+)-x64\.(?:tar\.gz|tgz|zip)$")
-_CUDART_ASSET = re.compile(r"cudart-llama-b(\d+)-bin-ubuntu-cuda-([0-9.]+)-x64\.tar\.gz$")
+# Anchored on purpose: ``cudart-llama-b123-bin-...`` CONTAINS the plain
+# ``llama-b123-bin-...`` substring, so an unanchored ``search`` would happily
+# match the cudart runtime archive as if it were the llama.cpp binary archive.
+_CPU_ASSET = re.compile(r"^llama-b(\d+)-bin-ubuntu-x64\.(?:tar\.gz|tgz|zip)$")
+_CUDA_ASSET = re.compile(
+    r"^llama-b(\d+)-bin-ubuntu-cuda-([0-9.]+)-x64\.(?:tar\.gz|tgz|zip)$"
+)
+_CUDART_ASSET = re.compile(
+    r"^cudart-llama-b(\d+)-bin-ubuntu-cuda-([0-9.]+)-x64\.tar\.gz$"
+)
 
 
 class LlamaError(RuntimeError):

@@ -163,3 +163,36 @@ def test_chat_fails_with_clear_message_when_server_down():
     sock.close()
     with pytest.raises(LlamaError, match="neon serve"):
         list(chat_stream([{"role": "user", "content": "hi"}], port=port))
+
+
+
+def test_select_assets_never_picks_the_cudart_archive_as_the_binary():
+    """Regression: 'cudart-llama-b...' contains 'llama-b...', so an unanchored
+    substring match selected the CUDA runtime archive instead of llama-server."""
+    releases = [
+        _release("b13146", [
+            _cudart(13146, "12.8"),
+            _asset(13146, "12.8"),
+            _cudart(13146, "13.5"),
+            _asset(13146, "13.5"),
+            _asset(13146, "x64", kind="ubuntu"),
+        ])
+    ]
+    _, main, cudart = select_assets(releases, "cuda", cuda_ver="12.8")
+    assert main["name"] == "llama-b13146-bin-ubuntu-cuda-12.8-x64.tar.gz"
+    assert cudart is not None
+    assert cudart["name"] == "cudart-llama-b13146-bin-ubuntu-cuda-12.8-x64.tar.gz"
+
+
+def test_select_assets_cpu_ignores_cuda_and_cudart_archives():
+    cpu_asset = {
+        "name": "llama-b13146-bin-ubuntu-x64.tar.gz",
+        "browser_download_url": "https://example.invalid/llama-cpu.tar.gz",
+        "size": 77,
+    }
+    releases = [
+        _release("b13146", [_cudart(13146, "12.8"), _asset(13146, "12.8"), cpu_asset])
+    ]
+    _, main, cudart = select_assets(releases, "cpu")
+    assert main["name"] == "llama-b13146-bin-ubuntu-x64.tar.gz"
+    assert cudart is None

@@ -88,7 +88,97 @@ Measured on the A100, not guessed:
   return empty `content` at low `max_tokens`; the client prints reasoning
   separately and defaults to 512 tokens.
 
+## Production cascade: vLLM first, GGUF always available
+
+`neon.provision` is the idempotent `colab new` state machine. It checks
+`colab sessions` before **every** attempt (anti-zombie), re-checks after any
+failure (a network timeout can fail after the VM was assigned), retries
+503/429/quota, aborts a rung on entitlement errors (`not entitled`,
+`requires Colab Pro`, ...), and records `active_tier.json`.
+
+| Tier | `colab new` flags | Budget |
+|------|-------------------|--------|
+| `G4` | `--gpu G4` | 3600 s |
+| `A100_80` | `--gpu A100 --high-mem` | 3600 s |
+| `A100_40` | `--gpu A100` | 1800 s |
+
+`neon.vllm_stack` builds the serving argv (no execution, no 0.0.0.0):
+
+- **Qwen4Exp is the preferred vLLM target.** `lued/Qwen4-35B-A3B-Heretic-W4A16-EfficientQAT`
+  (`model_type=qwen4_exp`, ~22.5 GB of real W4A16 weights) is documented in
+  stable vLLM via Engram PLE `disk_offload`. `dealignai/...-NVFP4`
+  (`qwen4_moe`) is **maybe-nightly** and is never attempt #1.
+- Verified flags: `--language-model-only`,
+  `--compilation-config '{"cudagraph_mode":"PIECEWISE"}'` (mandatory for
+  Qwen4Exp: the host/mmap PLE lookup cannot live in a monolithic CUDA graph),
+  `--disable-extensible-kv-cache` whenever `--kv-cache-dtype fp8` is tried,
+  and `--engram-config '{"disk_offload": true}'` on A100-40/RAM-tight tiers.
+  KV ladder: `nvfp4 → fp8 (with the disable flag) → auto (bf16)`, recording
+  the exact QSA-rejection reason before each hand-off.
+- Speculation ladder: DFlash2 (`num_speculative_tokens=7`, block rejection,
+  greedy draft, `--speculative-draft-kv-cache-dtype bf16`) → MTP
+  (`num_speculative_tokens=3`) → no speculation.
+- Env guards: `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`; the
+  best-effort `VLLM_QWEN4_NGRAM_BITS` / `VLLM_QWEN4_VISION_ON_HOST` vars are
+  inert if vLLM does not know them.
+
+### Isolated vLLM environment (never downgrade Colab's torch)
+
+```bash
+python -m neon.vllm_env ensure   # uv venv /tmp/vllm-env --python 3.12
+                                 # uv pip install --python ... vllm (wheels only)
+python -m neon.vllm_env status
+```
+
+The resolve/install step has a hard 240 s budget. Timeout, missing `uv`, or
+any install/import failure returns a fallback signal; callers must use
+`StackChoice(backend="llama-gguf")`. All vLLM launches use the venv's console
+script (`/tmp/vllm-env/bin/vllm`), never `sys.executable`.
+
+### GGUF fallback registry (verified access, no gated repos)
+
+| Tier | Primary | Alt |
+|------|---------|-----|
+| A100-40 | `AtomicChat/...` `AD-IQ3_S` 31.09 GB | `SC117/...` `UD-IQ4_XS` 32.04 GB |
+| A100-80 | `SC117/...` `UD-Q4_K_XL` 36.24 GB | — |
+| G4 | `SC117/...` `UD-Q4_K_XL` 36.24 GB | — |
+
+`mmproj` is resolved from the actual HF tree (`neon.gguf_registry.pick_mmproj`),
+because the filename differs per repo (`mmproj-BF16.gguf` for SC117 vs
+`mmproj-Qwen4-35B-A3B-BF16.gguf` for AtomicChat). `OS-Software/...Heretic-v2`
+is HTTP 401 (gated) and only a lineage reference. `ISTA-DASLab/...` lists only
+shard 1 of 2 and is marked incomplete, never primary.
+
+### Capacity makes the 1M vs 500K decision
+
+`neon.capacity` parses the real startup lines (`Available KV cache memory`,
+`GPU KV cache size`, `Maximum concurrency for ... tokens per request`) and
+`/metrics`. `decide_profile` only accepts a **zero-preemption** profile and
+then picks the one with the most safe subagents, tie-breaking on TTFT. The
+40 GB quick test must launch with `--language-model-only`: if 500K then shows
+`num_preemptions_total == 0` and supports ≥2–3 subagents with prefix caching,
+500K is the production profile.
+
+## Tunnel is opt-in only (SSH policy)
+
+`neon.tunnel` is **OFF by default** and returns `None` unless
+`enabled=True` is explicitly passed to `TunnelConfig` / `enable_tunnel`.
+Colab's FAQ permits SSH only when the compute-unit balance is positive; the
+free tier bans SSH shells. The primary transports remain `colab exec` and the
+`colab url` browser attach.
+
+When opted in, `enable_tunnel()` first patches
+`~/.config/colab-cli/settings.json` with `"enable_update_check": false`
+(surgical, atomic, idempotent, preserves all other keys), because the
+`[colab] A new version …` banner is printed to stdout and corrupts the
+`ProxyCommand` binary stream. It then renders an idempotent
+`Host colab-qwen4` stanza (`ExitOnForwardFailure yes`, keepalives,
+`LocalForward 8000 127.0.0.1:8000`) and a `keep_tunnel.sh` supervisor with a
+`curl -sf http://127.0.0.1:8000/v1/models` health gate, timestamped log and
+capped backoff. The script is written, never executed.
+
 ## Resumability and account portability
+
 
 - `jobs.py` writes an append-only `manifest.jsonl` plus atomic completion
   markers (`temp file → fsync → os.replace`). Re-runs skip completed items;
@@ -101,8 +191,9 @@ Measured on the A100, not guessed:
 
 ## ToS-safe by construction
 
-- No `0.0.0.0` bind, no ngrok/Cloudflare tunnel, no Gradio `share=True`, no SSH
-  daemon. `llama-server --host 127.0.0.1` only; `chat`/`ui` talk to localhost.
+- No `0.0.0.0` bind, no ngrok/Cloudflare tunnel, no Gradio `share=True`. The
+  SSH tunnel module is opt-in and off by default; `llama-server --host
+  127.0.0.1` only, and `chat`/`ui` talk to localhost.
 - No secrets are committed: the HF token (if any) comes from `HF_TOKEN` or
   `huggingface_hub.get_token()`. The Qwen4 GGUF repo is public, so a pull works
   without a token.
