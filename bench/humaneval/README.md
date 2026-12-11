@@ -33,7 +33,9 @@ server, using the official `human-eval` harness to execute the generated code.
 | `fetch_dataset.py` | download + sha256 verify + gunzip + 164-line/task-id guard |
 | `run_humaneval.py` | generate completions → `samples.jsonl` (official format) |
 | `score_humaneval.py` | run `evaluate_functional_correctness`, parse pass@1 → `score.json` |
+| `repair_arm.py` | execution-feedback repair arm (non-standard variant) |
 | `tests/test_humaneval.py` | pure-logic tests (no network, no GPU, no model) |
+| `tests/test_repair_arm.py` | pure-logic tests for the repair arm |
 | `data/` | cache created on the VM by `fetch_dataset.py` (git-ignored) |
 
 There is **no reference implementation and no canonical HumanEval solution**
@@ -143,6 +145,86 @@ session costs only the in-flight requests.
 - **The official harness asserts that every problem was attempted**, so score a
   full 164-problem samples file. A `--limit < 164` run can be generated (useful
   for smoke tests) but the official CLI will refuse to score it.
+
+## Execution-feedback repair arm (non-standard variant)
+
+`repair_arm.py` measures how much a repair loop with **real execution feedback**
+adds over single-shot pass@1. It is a *different benchmark*, not a better
+single-shot score.
+
+> **This is a non-standard variant (execution feedback); report it separately
+> from plain pass@1 and never merge the two numbers.** In this arm the model
+> sees the official `test` and the traceback, so the resulting number is not
+> comparable to the published single-shot HumanEval protocol.
+
+How a problem is solved (problems run concurrently):
+
+1. **Round 0** is exactly the plain message from `run_humaneval.py`; the
+   completion is assembled as `prompt + completion`.
+2. The assembled file is executed against the problem's official `test` in an
+   isolated subprocess (temporary directory, `python -I`, 10 s timeout,
+   cleaned environment). The local wrapper only answers pass/fail plus the
+   traceback tail; it is never used to claim the final score.
+3. On failure the next prompt contains the official test, the current full
+   file and the last ~15 traceback lines, with the instruction: *“Corrige el
+   archivo para que pase este test. Devuelve SOLO el bloque ```python completo
+   del archivo.”* The reply is re-extracted (the last python fence) and
+   re-executed.
+4. The loop stops at the first pass or after `--rounds` generation attempts
+   (round 0 is attempt 1).
+5. The final file of each problem is written to `samples.jsonl` in the official
+   format (`completion` = code after the prompt, indentation preserved), so
+   `score_humaneval.py` consumes it unchanged. **The final `repaired_pass@1`
+   still comes from the official harness**; when it cannot run (for example a
+   `--limit < 164` smoke run) the report falls back to the local pass flags and
+   says so.
+
+Outputs in `--out`:
+
+| file | content |
+| --- | --- |
+| `samples.jsonl` | official `{"task_id", "completion"}` (best/last file per problem) |
+| `per_problem.jsonl` | `rounds_used`, `passed_final`, per-round pass flags, error tails, chars |
+| `report.json` | baseline/repaired pass@1, fixed/broken/net delta, rounds histogram, per-problem, wall time |
+
+```bash
+# 4) execution-feedback arm (3 attempts per problem) with the plain baseline
+python bench/humaneval/repair_arm.py \
+  --out /content/humaneval_repair/ \
+  --rounds 3 --temp 0.2 --limit 164 --port 8000 \
+  --max-tokens 700 --concurrency 8 --no-thinking \
+  --baseline-samples /content/humaneval/samples.jsonl
+
+# optional: re-score the repair samples independently (same official harness)
+python bench/humaneval/score_humaneval.py \
+  --samples /content/humaneval_repair/samples.jsonl \
+  --score-out /content/humaneval_repair/score.json
+```
+
+The run ends with the delta table:
+
+```
+execution-feedback repair arm
+  baseline pass@1 : 0.8780
+  repaired pass@1 : ...
+  fixed N
+  broke M
+  net delta +/-K
+  rounds histogram: 1: ..., 2: ..., 3: ...
+```
+
+Delta definitions (official per-problem results from
+`<samples>_results.jsonl` on both sides):
+
+- `fixed_by_repair`: baseline failed, repaired passed.
+- `broken_by_repair`: baseline passed, repaired failed.
+- `net_delta`: `fixed_by_repair - broken_by_repair`.
+
+`--baseline-samples` is optional; without it the report shows only the local
+repaired flags and no delta. `--resume` skips task ids already present in **both**
+`per_problem.jsonl` and `samples.jsonl`, so a cut session is cheap. One failed
+request or test execution never aborts the run: the failure is recorded and the
+next problem continues.
 
 ## Safety / scope
 
