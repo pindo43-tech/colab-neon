@@ -9,6 +9,7 @@ dist/
 .scratch/
 bench_out/
 bench/humaneval/data/
+bench/bigcodebench/data/
 state/
 .neon/
 *.part
