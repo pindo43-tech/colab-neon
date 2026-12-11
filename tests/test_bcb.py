@@ -614,3 +614,35 @@ def test_no_canonical_bigcodebench_solution_is_shipped():
     sentinel = "permutations = list(itertools.permutations(numbers))"
     for path in sorted(BCB_DIR.glob("*.py")):
         assert sentinel not in path.read_text(encoding="utf-8"), path.name
+
+
+def test_main_writes_samples_end_to_end(monkeypatch, tmp_path):
+    """Regression: work() returns 3 values, the consumer used to unpack 2."""
+    import json as _json
+
+    from bench.bigcodebench import run_bcb
+
+    problems = [
+        {
+            "task_id": "BigCodeBench/0",
+            "instruct_prompt": "Escribe codigo",
+            "complete_prompt": "",
+            "canonical_solution": "",
+            "test": "",
+            "code_prompt": "def f():\n",
+            "entry_point": "f",
+        }
+    ]
+    monkeypatch.setattr(run_bcb.fetch_dataset, "prepare", lambda *a, **k: problems)
+    monkeypatch.setattr(run_bcb, "chat_completion", lambda *a, **k: "```python\nprint(1)\n```")
+
+    out = tmp_path / "samples.jsonl"
+    rc = run_bcb.main(
+        ["--out", str(out), "--limit", "1", "--n", "1", "--port", "8000"]
+    )
+    assert rc == 0
+    lines = [line for line in out.read_text().splitlines() if line.strip()]
+    assert len(lines) == 1
+    record = _json.loads(lines[0])
+    assert record["task_id"] == "BigCodeBench/0"
+    assert "solution" in record

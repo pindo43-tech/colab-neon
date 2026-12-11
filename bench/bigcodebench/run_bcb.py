@@ -448,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
             # One writer (this thread) keeps the jsonl strictly append-only.
             for future in as_completed(futures):
                 problem_index, _sample_index = futures[future]
-                text, error = future.result()
+                _index, text, error = future.result()
                 problem = problems[problem_index]
                 if error is None:
                     code = extract_code(text)
