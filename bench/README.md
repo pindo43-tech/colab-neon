@@ -36,3 +36,10 @@ directories that are always removed, and the runner never binds a port.
 One user message: the fixed Spanish instruction "Responde SOLO con un bloque de
 codigo Python completo para interval_map.py. Nada de explicaciones." plus the
 verbatim spec. No test name, assertion, or fixture hint is included.
+
+## HumanEval
+
+A separate benchmark that runs the **official** OpenAI HumanEval harness against
+the local llama.cpp server lives in `bench/humaneval/`; see
+[`humaneval/README.md`](humaneval/README.md) for the exact fetch → run → score
+reproduction steps.
