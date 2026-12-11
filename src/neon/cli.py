@@ -945,6 +945,7 @@ def cmd_capacity(args) -> int:
         shared_prefix_tokens=args.shared_prefix_tokens,
         per_agent_tokens=args.per_agent_tokens,
         port=args.port,
+        keep_server=getattr(args, "keep_server", False),
     )
     payload: dict = {"out": str(args.out), "backend": "unknown"}
     try:
@@ -1122,6 +1123,11 @@ def build_parser() -> argparse.ArgumentParser:
     cap_run.add_argument("--per-agent-tokens", type=int, default=32768)
     cap_run.add_argument("--port", type=int, default=8000)
     cap_run.add_argument("--json", action="store_true")
+    cap_run.add_argument(
+        "--keep-server",
+        action="store_true",
+        help="leave the vLLM server running after the benchmark (production mode)",
+    )
     cap_run.set_defaults(func=cmd_capacity)
 
     return parser

@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Callable, Optional, Sequence
 
 DEFAULT_VENV = Path("/tmp/vllm-env")
-DEFAULT_TIMEOUT_S = 240.0
+DEFAULT_TIMEOUT_S = 420.0
 UV_HTTP_TIMEOUT = "600"
 
 #: vLLM 0.35.0 pins ``torch==2.14.0``.  PyPI's default torch wheel is NOT the

@@ -529,6 +529,7 @@ def run_capacity(
     request_timeout: float = REQUEST_TIMEOUT_S,
     log_dir: Optional[Path | str] = None,
     gpu_name: Optional[str] = None,
+    keep_server: bool = False,
 ) -> int:
     """Run the measurement and write ``out``; returns a process exit code."""
     if host != HOST:
@@ -636,7 +637,9 @@ def run_capacity(
             failures.append(f"{name}: {error}")
             metrics_after = metrics_after or metrics_before
         finally:
-            stop(proc, grace=TERMINATE_GRACE_S, kill_grace=KILL_GRACE_S)
+            # Production mode: the server must stay hot for OpenCode/Hermes.
+            if not keep_server:
+                stop(proc, grace=TERMINATE_GRACE_S, kill_grace=KILL_GRACE_S)
 
         entry, profile_report = _profile_entry(
             name,

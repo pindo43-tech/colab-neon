@@ -1,4 +1,4 @@
-"""Isolated vLLM venv: uv only, wheels only, hard 240 s budget, no system pip."""
+"""Isolated vLLM venv: uv only, wheels only, hard 420 s budget, no system pip."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ class FakeRunner:
         return Proc(0, stdout="ok")
 
 
-def test_ensure_uses_uv_venv_and_wheels_with_240s_budget():
+def test_ensure_uses_uv_venv_and_wheels_with_420s_budget():
     runner = FakeRunner()
     result = ensure_vllm_env(
         "/tmp/vllm-env",
@@ -102,7 +102,10 @@ def test_timeout_is_hard_even_before_the_first_step():
 
     runner = FakeRunner()
     result = ensure_vllm_env(
-        runner=runner, which=lambda name: "/usr/bin/uv", clock=tick
+        runner=runner,
+        which=lambda name: "/usr/bin/uv",
+        clock=tick,
+        timeout_s=120.0,
     )
     assert result.ok is False
     assert "timeout" in result.reason.lower()
