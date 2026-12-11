@@ -232,3 +232,39 @@ def test_run_arm_never_binds_a_port():
     source = (ROOT / "bench" / "run_arm.py").read_text(encoding="utf-8")
     for forbidden in ("socket", "http.server", "bind(", "listen("):
         assert forbidden not in source
+
+
+def test_no_thinking_sends_chat_template_kwargs(monkeypatch):
+    """Qwen4 burns its budget on reasoning; the switch must reach the payload."""
+    import json as _json
+
+    from bench import run_arm as R
+
+    captured: dict = {}
+
+    class FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout=None):  # noqa: ARG001
+        captured["payload"] = _json.loads(req.data.decode())
+        return FakeResp(
+            b'{"choices":[{"message":{"content":"```python\\nx=1\\n```"}}],'
+            b'"usage":{"completion_tokens":5}}'
+        )
+
+    monkeypatch.setattr(R.urllib.request, "urlopen", fake_urlopen)
+    text = R.chat_completion(
+        "http://127.0.0.1:9/v1", "hola", disable_thinking=True, attempts=1
+    )
+    assert captured["payload"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "```python" in text

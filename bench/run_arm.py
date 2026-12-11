@@ -222,6 +222,7 @@ def chat_completion(
     model: str = "local",
     timeout: float = 300.0,
     attempts: int = 2,
+    disable_thinking: bool = False,
 ) -> str:
     """POST a single non-streaming chat completion and return its text."""
     endpoint = base_url.rstrip("/") + "/chat/completions"
@@ -232,6 +233,11 @@ def chat_completion(
         "max_tokens": int(max_tokens),
         "stream": False,
     }
+    if disable_thinking:
+        # Qwen4 spends thousands of tokens in reasoning and returns empty
+        # ``content`` when the budget runs out.  The chat template accepts
+        # this switch, which is the documented way to turn thinking off.
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     body = json.dumps(payload).encode("utf-8")
     last_error: Exception | None = None
     for attempt in range(max(1, attempts)):
@@ -272,6 +278,7 @@ def fetch_sample_texts(
     max_tokens: int,
     model: str,
     timeout: float,
+    disable_thinking: bool = False,
 ) -> dict[int, tuple[str | None, str | None]]:
     """Fire all requests concurrently.
 
@@ -290,6 +297,7 @@ def fetch_sample_texts(
                 max_tokens=max_tokens,
                 model=model,
                 timeout=timeout,
+                disable_thinking=disable_thinking,
             ), None
         except Exception as exc:  # noqa: BLE001 - stored in the sample record
             return index, None, str(exc)
@@ -447,6 +455,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=8000, help="local OpenAI-compatible server port")
     parser.add_argument("--base-url", default=None, help="full base URL, overrides --port")
     parser.add_argument("--max-tokens", type=int, default=1200)
+    parser.add_argument(
+        "--no-thinking",
+        action="store_true",
+        help="send chat_template_kwargs={enable_thinking:false} (Qwen4 otherwise "
+        "burns the whole token budget on reasoning and returns empty content)",
+    )
     parser.add_argument("--label", default=None, help="human readable arm label")
     parser.add_argument("--model", default="local", help="model name sent to the server")
     parser.add_argument("--request-timeout", type=float, default=300.0)
@@ -484,6 +498,7 @@ def main(argv: list[str] | None = None) -> int:
             todo,
             temperature=args.temp,
             max_tokens=args.max_tokens,
+            disable_thinking=args.no_thinking,
             model=args.model,
             timeout=args.request_timeout,
         )
